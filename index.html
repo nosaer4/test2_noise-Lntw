@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <title>층간충격음 L’nT,w 측정 (웹)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+      padding: 16px;
+      line-height: 1.5;
+      max-width: 800px;
+      margin: 0 auto;
+    }
+    h1 {
+      font-size: 1.4rem;
+      margin-bottom: 0.5rem;
+    }
+    button {
+      padding: 10px 16px;
+      margin: 4px;
+      font-size: 1rem;
+    }
+    input {
+      padding: 6px;
+      font-size: 1rem;
+      width: 90px;
+    }
+    table {
+      border-collapse: collapse;
+      margin-top: 12px;
+      width: 100%;
+      max-width: 420px;
+    }
+    table, th, td {
+      border: 1px solid #ccc;
+    }
+    th, td {
+      padding: 4px 6px;
+      text-align: right;
+      font-size: 0.9rem;
+    }
+    th:first-child, td:first-child {
+      text-align: left;
+    }
+    #status {
+      margin-top: 8px;
+      font-size: 0.9rem;
+      color: #444;
+    }
+    #error {
+      margin-top: 8px;
+      font-size: 0.9rem;
+      color: #c00;
+    }
+    #lnTwResult {
+      margin-top: 12px;
+      font-size: 1.1rem;
+      font-weight: bold;
+    }
+    #devInfo {
+      margin-top: 4px;
+      font-size: 0.85rem;
+      color: #555;
+      white-space: pre-line;
+    }
+  </style>
+</head>
+<body>
+  <h1>층간충격음 L’nT,w 측정 (비공인 · 웹버전)</h1>
+  <p>
+    아이폰 Safari에서 작동하는 L’nT,w 측정 페이지입니다.<br/>
+    100–3150 Hz 1/3 옥타브 밴드(100,125,…,3150 Hz)의 시간 평균 레벨을 기준으로 ISO 717-2 방식 L’nT,w 를 계산합니다.<br/>
+    배경소음은 보정하지 않고, 잔향시간 T = 0.5 s 로 가정합니다.
+  </p>
+
+  <div>
+    <button id="startBtn">측정 시작</button>
+    <button id="stopBtn" disabled>측정 종료</button>
+  </div>
+
+  <div style="margin-top:8px;">
+    <label>
+      캘리브레이션 오프셋 (dB):
+      <input id="calOffset" type="number" step="0.1" value="0.0" />
+    </label>
+    <span style="font-size:0.85rem; color:#666;">
+      (기본값 +120 dB가 내부에 적용되며, 이 값은 추가 보정용입니다.)
+    </span>
+  </div>
+
+  <div id="status"></div>
+  <div id="error"></div>
+
+  <h2>L’nT,w 결과</h2>
+  <div id="lnTwResult">아직 측정하지 않았습니다.</div>
+  <div id="devInfo"></div>
+
+  <h3>1/3 옥타브별 L’nT(f)</h3>
+  <table id="bandTable">
+    <thead>
+      <tr>
+        <th>중심주파수 (Hz)</th>
+        <th>L’nT(f) (dB)</th>
+      </tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+
+  <script>
+    // 1/3 옥타브 중심주파수
+    const centers = [
+      100, 125, 160, 200, 250, 315,
+      400, 500, 630, 800, 1000, 1250,
+      1600, 2000, 2500, 3150
+    ];
+
+    // ISO 717-2 reference curve (1/3 octave, 100–3150 Hz)
+    const isoRef = [
+      62, 62, 62, 62, 62, 62,
+      61, 60, 59, 58, 57, 54,
+      51, 48, 45, 42
+    ];
+
+    const bands = centers.map(fc => {
+      const k = Math.pow(2, 1/6); // ±1/6 octave
+      return { center: fc, fLow: fc / k, fHigh: fc * k };
+    });
+
+    // ISO 717-2: LnT -> LnT,w
+    function calcLnTw(LnT) {
+      if (LnT.length !== centers.length) return { lnTw: null };
+
+      let bestShift = null;
+      let bestSum = -1;
+      let bestDevList = null;
+
+      for (let s = -40; s <= 40; s++) {
+        let devSum = 0;
+        let valid = true;
+        let devList = [];
+
+        for (let i = 0; i < LnT.length; i++) {
+          const di = LnT[i] - (isoRef[i] + s);
+          if (di > 0) {
+            devSum += di;
+            const limit = (i === 0) ? 15 : 10; // 100 Hz만 15 dB
+            if (di > limit) {
+              valid = false;
+              break;
+            }
+            devList.push({ idx: i, dev: di });
+          }
+        }
+
+        if (!valid) continue;
+        if (devSum <= 32 && devSum > bestSum) {
+          bestSum = devSum;
+          bestShift = s;
+          bestDevList = devList;
+        }
+      }
+
+      if (bestShift === null) return { lnTw: null };
+
+      const idx500 = centers.indexOf(500);
+      const lnTw = isoRef[idx500] + bestShift;
+
+      return {
+        lnTw,
+        shift: bestShift,
+        devSum: bestSum,
+        devList: bestDevList || []
+      };
+    }
+
+    // Web Audio / 측정 관련 상태 변수
+    let audioContext = null;
+    let analyser = null;
+    let micStream = null;
+    let running = false;
+    let rafId = null;
+    let lastTimestamp = 0;
+    let totalTime = 0;
+    let sumLinEnergy = new Array(centers.length).fill(0);
+
+    const fftSize = 2048;
+    const freqData = new Float32Array(fftSize / 2);
+
+    const statusEl = document.getElementById("status");
+    const errorEl = document.getElementById("error");
+    const lnTwResultEl = document.getElementById("lnTwResult");
+    const devInfoEl = document.getElementById("devInfo");
+    const bandTableBody = document.querySelector("#bandTable tbody");
+
+    function resetMeasurement() {
+      sumLinEnergy = new Array(centers.length).fill(0);
+      totalTime = 0;
+      lastTimestamp = 0;
+      devInfoEl.textContent = "";
+      errorEl.textContent = "";
+      statusEl.textContent = "";
+      bandTableBody.innerHTML = "";
+    }
+
+    function measurementLoop(timestamp) {
+      if (!running) return;
+
+      if (lastTimestamp === 0) {
+        lastTimestamp = timestamp;
+      }
+      const dt = (timestamp - lastTimestamp) / 1000.0;
+      lastTimestamp = timestamp;
+      totalTime += dt;
+
+      analyser.getFloatFrequencyData(freqData);
+      const sampleRate = audioContext.sampleRate;
+      const binCount = freqData.length;
+      const bandLin = new Array(centers.length).fill(0);
+
+      for (let bin = 0; bin < binCount; bin++) {
+        const f = bin * sampleRate / (2 * binCount); // 0~Nyquist
+        const Lbin = freqData[bin]; // dB (상대값, dBFS 계열)
+        if (!Number.isFinite(Lbin)) continue;
+        const lin = Math.pow(10, Lbin / 10);
+
+        for (let i = 0; i < bands.length; i++) {
+          const b = bands[i];
+          if (f >= b.fLow && f < b.fHigh) {
+            bandLin[i] += lin;
+            break;
+          }
+        }
+      }
+
+      for (let i = 0; i < centers.length; i++) {
+        sumLinEnergy[i] += bandLin[i] * dt;
+      }
+
+      statusEl.textContent = `측정 중… 경과 시간: ${totalTime.toFixed(1)} s`;
+      rafId = requestAnimationFrame(measurementLoop);
+    }
+
+    async function startMeasurement() {
+      errorEl.textContent = "";
+      lnTwResultEl.textContent = "측정 중…";
+      devInfoEl.textContent = "";
+      resetMeasurement();
+
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        errorEl.textContent = "이 브라우저는 마이크 접근(getUserMedia)을 지원하지 않습니다.";
+        lnTwResultEl.textContent = "지원되지 않는 환경입니다.";
+        return;
+      }
+
+      statusEl.textContent = "마이크 권한 요청 중…";
+
+      try {
+        audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false
+          }
+        });
+        micStream = stream;
+
+        const source = audioContext.createMediaStreamSource(stream);
+        analyser = audioContext.createAnalyser();
+        analyser.fftSize = fftSize;
+        analyser.smoothingTimeConstant = 0;
+
+        source.connect(analyser);
+
+        running = true;
+        lastTimestamp = 0;
+
+        document.getElementById("startBtn").disabled = true;
+        document.getElementById("stopBtn").disabled = false;
+        statusEl.textContent = "측정 시작. 윗층 가진을 계속 동작시키세요.";
+
+        rafId = requestAnimationFrame(measurementLoop);
+      } catch (e) {
+        console.error(e);
+        errorEl.textContent = "마이크 접근 실패: " + e.message;
+        lnTwResultEl.textContent = "마이크 오류";
+      }
+    }
+
+    function stopMeasurement() {
+      running = false;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+
+      if (micStream) {
+        micStream.getTracks().forEach(t => t.stop());
+        micStream = null;
+      }
+      if (audioContext) {
+        audioContext.close();
+        audioContext = null;
+      }
+
+      document.getElementById("startBtn").disabled = false;
+      document.getElementById("stopBtn").disabled = true;
+
+      if (totalTime <= 0) {
+        errorEl.textContent = "측정 시간이 너무 짧습니다.";
+        lnTwResultEl.textContent = "측정 실패";
+        return;
+      }
+
+      const userOffset = parseFloat(document.getElementById("calOffset").value) || 0;
+      const baseOffset = 120; // dBFS -> 대략적인 dB SPL 영역으로 올리기
+      const LnT = [];
+
+      for (let i = 0; i < centers.length; i++) {
+        const linSum = sumLinEnergy[i];
+        if (linSum <= 0) {
+          LnT.push(-100);
+        } else {
+          const meanLin = linSum / totalTime;
+          const L = 10 * Math.log10(meanLin) + baseOffset + userOffset;
+          LnT.push(L);
+        }
+      }
+
+      // ISO 717-2 L’nT,w 계산
+      const r = calcLnTw(LnT);
+
+      if (r.lnTw === null) {
+        lnTwResultEl.textContent = "L’nT,w 계산 실패 (조건을 만족하는 참조곡선 없음)";
+        devInfoEl.textContent = "";
+      } else {
+        lnTwResultEl.textContent =
+          `L’nT,w ≈ ${r.lnTw.toFixed(1)} dB  (shift s = ${r.shift} dB)`;
+        let txt = `불리한 편차합 Σdᵢ = ${r.devSum.toFixed(2)} dB\n`;
+        txt += "편차가 양수인 밴드:\n";
+        if (!r.devList || r.devList.length === 0) {
+          txt += "없음 (모든 밴드가 참조곡선 이하)";
+        } else {
+          r.devList.forEach(d => {
+            txt += `${centers[d.idx]} Hz: ${d.dev.toFixed(2)} dB\n`;
+          });
+        }
+        devInfoEl.textContent = txt;
+      }
+
+      // 테이블 업데이트
+      bandTableBody.innerHTML = "";
+      centers.forEach((fc, i) => {
+        const tr = document.createElement("tr");
+        const td1 = document.createElement("td");
+        const td2 = document.createElement("td");
+        td1.textContent = `${fc}`;
+        td2.textContent = `${LnT[i].toFixed(1)}`;
+        tr.appendChild(td1);
+        tr.appendChild(td2);
+        bandTableBody.appendChild(tr);
+      });
+
+      statusEl.textContent = `측정 종료. 총 시간: ${totalTime.toFixed(1)} s`;
+    }
+
+    document.getElementById("startBtn").addEventListener("click", startMeasurement);
+    document.getElementById("stopBtn").addEventListener("click", stopMeasurement);
+  </script>
+</body>
+</html>
